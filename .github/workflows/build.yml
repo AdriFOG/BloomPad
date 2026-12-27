@@ -61,23 +61,24 @@ jobs:
           mkdir -p output/Payload
           cp -R iOS/build/Build/Products/Release-iphoneos/BloomPad.app output/Payload/
           cd output
-          ditto -c -k --keepParent Payload BloomPad-0.1.0-unsigned.ipa
+          ditto -c -k --keepParent Payload BloomPad-0.1.1-unsigned.ipa
           python3 - <<'PY'
           import zipfile, plistlib
-          with zipfile.ZipFile('BloomPad-0.1.0-unsigned.ipa') as z:
+          with zipfile.ZipFile('BloomPad-0.1.1-unsigned.ipa') as z:
               assert z.testzip() is None
               p=plistlib.loads(z.read('Payload/BloomPad.app/Info.plist'))
               assert p['CFBundleIdentifier']=='org.bloompad.local'
-              assert p['CFBundleShortVersionString']=='0.1.0'
+              assert p['CFBundleShortVersionString']=='0.1.1'
+              assert p['CFBundleVersion']=='2'
               assert '_bloompad._tcp' in p['NSBonjourServices']
               assert 'NSCameraUsageDescription' in p
               assert z.getinfo('Payload/BloomPad.app/BloomPad').file_size>0
           PY
-          shasum -a 256 BloomPad-0.1.0-unsigned.ipa > SHA256SUMS.txt
+          shasum -a 256 BloomPad-0.1.1-unsigned.ipa > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: BloomPad-iOS-IPA
           path: |
-            output/BloomPad-0.1.0-unsigned.ipa
+            output/BloomPad-0.1.1-unsigned.ipa
             output/SHA256SUMS.txt
           if-no-files-found: error

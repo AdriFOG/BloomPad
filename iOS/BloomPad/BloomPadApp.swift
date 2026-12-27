@@ -9,6 +9,34 @@ struct Identity: Codable {
     let id: String
     let pin: String
     let token: String
+    // Optional for compatibility with 0.1.0 Keychain records.
+    var hosts: [String]? = nil
+    var port: UInt16? = nil
+}
+
+struct PairCandidate {
+    let id: String
+    let pin: String
+    let secret: String
+    let hosts: [String]
+    let port: UInt16?
+}
+
+enum LANAddress {
+    static func valid(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let numbers = parts.compactMap { part -> Int? in
+            guard !part.isEmpty, part.count <= 3,
+                  part.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+                  let n = Int(part), n <= 255, String(n) == String(part) else { return nil }
+            return n
+        }
+        guard numbers.count == 4 else { return false }
+        return numbers[0] == 10 ||
+            (numbers[0] == 172 && (16...31).contains(numbers[1])) ||
+            (numbers[0] == 192 && numbers[1] == 168)
+    }
 }
 
 enum PairStore {
@@ -47,7 +75,11 @@ enum PairStore {
     @Published var remembered = PairStore.load() != nil
     @Published var proposed: URL?
     private var stored = PairStore.load()
-    private var pending: (id: String,pin: String,secret: String)?
+    private var pending: PairCandidate?
+    private var browserProblem: String?
+    private var attemptIndex = 0
+    private var lastConnectionProblem: String?
+    private var pausedAfterRejection = false
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var endpoints = [NWBrowser.Result]()
@@ -63,6 +95,10 @@ enum PairStore {
     func start() {
         guard !active else { return }
         active = true
+        attemptIndex = 0
+        pausedAfterRejection = false
+        browserProblem = nil
+        lastConnectionProblem = nil
         let parameters = NWParameters.tcp
         parameters.includePeerToPeer = false
         let b = NWBrowser(for:.bonjour(type:"_bloompad._tcp",domain:"local."),using:parameters)
@@ -70,7 +106,18 @@ enum PairStore {
         b.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
                 guard let self, self.browser === b else { return }
-                if case .failed = state { self.status = "Revisa el permiso de Red local" }
+                switch state {
+                case .failed(let error), .waiting(let error):
+                    self.browserProblem = self.discoveryMessage(error)
+                    if self.connection == nil && !self.ready && !self.pausedAfterRejection {
+                        self.status = self.browserProblem ?? "No se pudo buscar por Bonjour"
+                        self.connectIfPossible()
+                    }
+                case .ready:
+                    self.browserProblem = nil
+                    if self.connection == nil { self.connectIfPossible() }
+                default: break
+                }
             }
         }
         b.browseResultsChangedHandler = { [weak self] results,_ in
@@ -79,8 +126,8 @@ enum PairStore {
                 self.endpoints = Array(results); self.connectIfPossible()
             }
         }
+        status = stored == nil && pending == nil ? "Escanea el QR de tu PC" : "Buscando tu PC…"
         b.start(queue:queue)
-        status = stored == nil ? "Escanea el QR de tu PC" : "Buscando tu PC…"
         connectIfPossible()
     }
     func stop() {
@@ -89,12 +136,36 @@ enum PairStore {
         disconnect(); status = "Desconectado"
     }
     func receivePairURL(_ url: URL) {
-        guard url.scheme == "bloompad",url.host == "pair" else { return }
+        guard url.scheme == "bloompad",url.host == "pair",url.absoluteString.count <= 1024 else { return }
         proposed = url
+    }
+    private func discoveryMessage(_ error: NWError) -> String {
+        if case .dns(let code) = error, code == -65570 {
+            return "Bonjour no autorizado; permite Red local o usa IP directa"
+        }
+        return "No se pudo descubrir la PC por Bonjour (\(error))"
+    }
+    func retryConnection() {
+        stop()
+        start()
+    }
+    func updateRememberedIP(_ ip: String) {
+        let host = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var identity = stored, LANAddress.valid(host) else {
+            status = "IP privada inválida"; return
+        }
+        identity.hosts = [host]
+        identity.port = identity.port ?? 48172
+        guard PairStore.save(identity) else { status = "No se pudo guardar la IP"; return }
+        stored = identity
+        pending = nil
+        retryConnection()
     }
     func acceptPair() {
         guard let url=proposed,let c=URLComponents(url:url,resolvingAgainstBaseURL:false),
-              let q=c.queryItems,q.count==3,
+              c.path.isEmpty, c.fragment == nil, c.user == nil, c.password == nil, c.port == nil,
+              let q=c.queryItems, Set(q.map(\.name)).count == q.count,
+              Set(q.map(\.name)) == Set(["id","pin","secret"]) || Set(q.map(\.name)) == Set(["id","pin","secret","hosts","port"]),
               let id=q.first(where:{$0.name=="id"})?.value,
               let pin=q.first(where:{$0.name=="pin"})?.value,
               let secret=q.first(where:{$0.name=="secret"})?.value,
@@ -102,22 +173,52 @@ enum PairStore {
               pin.range(of:"^[a-f0-9]{64}$",options:.regularExpression) != nil,
               secret.range(of:"^[A-Za-z0-9_-]{40,64}$",options:.regularExpression) != nil
         else { proposed=nil; status="QR inválido"; return }
-        proposed=nil; pending=(id,pin,secret)
+        let hostsValue = q.first(where: { $0.name == "hosts" })?.value
+        let portValue = q.first(where: { $0.name == "port" })?.value
+        var hosts = [String]()
+        var port: UInt16? = nil
+        if let hostsValue, let portValue {
+            hosts = hostsValue.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            guard (1...8).contains(hosts.count), Set(hosts).count == hosts.count,
+                  hosts.allSatisfy(LANAddress.valid),
+                  let number = UInt16(portValue), number > 0, String(number) == portValue else {
+                proposed=nil; status="QR contiene una dirección LAN inválida"; return
+            }
+            port = number
+        } else if q.count != 3 {
+            proposed=nil; status="QR inválido"; return
+        }
+        proposed=nil; pending=PairCandidate(id:id,pin:pin,secret:secret,hosts:hosts,port:port)
+        retry?.cancel(); retry=nil; attemptIndex=0; lastConnectionProblem=nil; pausedAfterRejection=false
         disconnect(); status="Vinculando…"; connectIfPossible()
     }
     func forget() {
         disconnect(); retry?.cancel(); retry=nil
         PairStore.clear(); stored=nil; pending=nil; remembered=false
+        attemptIndex=0; lastConnectionProblem=nil
         status="Escanea el QR de tu PC"
     }
     private func connectIfPossible() {
-        guard active,connection == nil,let id=pending?.id ?? stored?.id,
+        guard active,!pausedAfterRejection,connection == nil,let id=pending?.id ?? stored?.id,
               let pin=pending?.pin ?? stored?.pin else { return }
         let serviceName = "BloomPad-" + String(id.prefix(10))
-        guard let endpoint=endpoints.first(where:{
-            if case .service(let name,_,_,_) = $0.endpoint { return name == String(serviceName) }
+        let advertised = endpoints.first(where:{
+            if case .service(let name,_,_,_) = $0.endpoint { return name == serviceName }
             return false
-        })?.endpoint else { status="Buscando tu PC…"; return }
+        })?.endpoint
+        let hosts = (pending?.hosts ?? stored?.hosts ?? []).filter(LANAddress.valid)
+        let port = pending != nil ? pending?.port : stored?.port
+        var candidates = [(NWEndpoint, Bool)]()
+        if let advertised { candidates.append((advertised, false)) }
+        if let port, let networkPort = NWEndpoint.Port(rawValue: port) {
+            for ip in hosts.prefix(8) { candidates.append((.hostPort(host: NWEndpoint.Host(ip), port: networkPort), true)) }
+        }
+        guard !candidates.isEmpty else {
+            status = browserProblem ?? "Buscando tu PC…"
+            return
+        }
+        let (endpoint, direct) = candidates[attemptIndex % candidates.count]
+        status = direct ? "Conectando por IP local…" : "Conectando por Bonjour…"
         generation=UUID(); let gen=generation
         let tls=NWProtocolTLS.Options()
         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions,.TLSv12)
@@ -139,8 +240,13 @@ enum PairStore {
                     self.receive(gen)
                     if let pair=self.pending { self.sendRaw(["op":"pair","secret":pair.secret]) }
                     else if let saved=self.stored { self.sendRaw(["op":"auth","token":saved.token]) }
-                case .failed, .cancelled: self.scheduleRetry(gen)
-                case .waiting: self.status="Esperando conexión…"
+                case .failed(let error):
+                    self.lastConnectionProblem = "No se pudo conectar (\(direct ? "IP" : "Bonjour")): \(error)"
+                    self.scheduleRetry(gen)
+                case .cancelled: self.scheduleRetry(gen)
+                case .waiting(let error):
+                    self.lastConnectionProblem = "Red o receptor no disponible (\(error))"
+                    self.status=self.lastConnectionProblem ?? "Esperando conexión…"
                 default: break
                 }
             }
@@ -148,8 +254,9 @@ enum PairStore {
         conn.start(queue:queue)
         // A failed/stalled handshake cannot leave the UI half connected indefinitely.
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds:8_000_000_000)
+            try? await Task.sleep(nanoseconds:5_000_000_000)
             guard let self,self.generation==gen,!self.authenticated else { return }
+            self.lastConnectionProblem = "Tiempo agotado; revisa que BloomPad esté abierto en Windows y su firewall privado"
             self.scheduleRetry(gen)
         }
     }
@@ -182,19 +289,24 @@ enum PairStore {
     }
     private func handle(_ m:[String:Any]) {
         guard m["ok"] as? Bool == true else {
-            pending=nil
+            let reason=m["error"] as? String
+            if reason != "busy" { pending=nil }
+            pausedAfterRejection=true
+            retry?.cancel(); retry=nil
             disconnect()
-            status="PC ocupada o vinculación revocada. Escanea de nuevo si es necesario."
+            status = reason == "busy" ? "PC ocupada: pulsa Reintentar cuando se desconecte" :
+                "Vinculación rechazada o QR vencido. Escanea uno nuevo."
             return
         }
         if authenticated { lastPong=Date();return }
         if let pair=pending {
             guard let token=m["token"] as? String,token.count>=40 else { disconnect();return }
-            let identity=Identity(id:pair.id,pin:pair.pin,token:token)
+            let identity=Identity(id:pair.id,pin:pair.pin,token:token,hosts:pair.hosts,port:pair.port)
             guard PairStore.save(identity) else { disconnect(); status="No se pudo guardar la vinculación";return }
             stored=identity; remembered=true; pending=nil
         }
         authenticated=true; ready=true; lastPong=Date();status="Conectado"
+        attemptIndex=0; lastConnectionProblem=nil
         pulse?.invalidate()
         pulse=Timer.scheduledTimer(withTimeInterval:1,repeats:true){ [weak self] _ in
             Task { @MainActor in
@@ -210,7 +322,8 @@ enum PairStore {
     }
     private func scheduleRetry(_ gen:UUID) {
         guard generation==gen else { return }
-        disconnect(); status="Reconectando…"; retry?.cancel()
+        attemptIndex += 1
+        disconnect(); status=lastConnectionProblem ?? "Reconectando…"; retry?.cancel()
         retry=Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds:1_500_000_000)
             guard !Task.isCancelled,let self,self.active else { return }
@@ -321,6 +434,8 @@ struct PairScanner:UIViewControllerRepresentable {
 struct PadView:View {
     @StateObject private var link=PadLink()
     @State private var scanning=false
+    @State private var editingIP=false
+    @State private var manualIP=""
     @Environment(\.scenePhase) var phase
     var body:some View {
         VStack(spacing:18){
@@ -335,7 +450,13 @@ struct PadView:View {
                 else { Image(systemName:"hand.draw").font(.system(size:36)).foregroundStyle(.secondary.opacity(0.35)) }
                 TouchSurface(link:link).accessibilityLabel("Área táctil del mouse")
             }
-            if !link.ready { Button {scanning=true} label:{Label("Escanear QR",systemImage:"qrcode.viewfinder")} .buttonStyle(.borderedProminent) }
+            if !link.ready {
+                Button {scanning=true} label:{Label("Escanear QR",systemImage:"qrcode.viewfinder")}.buttonStyle(.borderedProminent)
+                HStack(spacing: 18) {
+                    Button("Reintentar") { link.retryConnection() }
+                    if link.remembered { Button("Cambiar IP") { manualIP=""; editingIP=true } }
+                }.font(.subheadline)
+            }
             HStack {
                 Button {link.button("left")} label:{Label("Izquierdo",systemImage:"cursorarrow.click").frame(maxWidth:.infinity,minHeight:46)}
                 Button {link.button("right")} label:{Label("Derecho",systemImage:"cursorarrow.click.2").frame(maxWidth:.infinity,minHeight:46)}
@@ -352,6 +473,11 @@ struct PadView:View {
             Button("Vincular"){link.acceptPair()}
             Button("Cancelar",role:.cancel){link.proposed=nil}
         } message:{Text("Solo acepta el QR mostrado por tu propia PC.")}
+        .alert("IP de tu PC vinculada",isPresented:$editingIP) {
+            TextField("192.168.1.10",text:$manualIP).keyboardType(.numbersAndPunctuation)
+            Button("Conectar") { link.updateRememberedIP(manualIP) }
+            Button("Cancelar",role:.cancel) {}
+        } message: { Text("La identidad y el certificado de tu PC deben seguir siendo los mismos.") }
     }
 }
 

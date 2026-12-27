@@ -2,7 +2,8 @@ import hashlib, json, socket, ssl, tempfile, threading, time, unittest, sys
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"Windows"))
-from server import Receiver, validate, local
+from server import Receiver, validate, local, pair_url, lan_addresses
+from unittest.mock import patch
 
 class Mouse:
     def __init__(self): self.events=[];self.releases=0
@@ -25,6 +26,24 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(validate({"op":"move","dx":99999,"dy":0}))
         self.assertFalse(validate({"op":"move","dx":True,"dy":0}))
         self.assertFalse(validate({"op":"click","button":"middle"}))
+    def test_direct_pair_qr(self):
+        url=pair_url("a"*32, "b"*64, "c"*43,
+                     ["192.168.1.5", "10.0.0.2", "192.168.1.5", "8.8.8.8", "127.0.0.1", "::1"], 48172)
+        p=urlparse(url); data=parse_qs(p.query)
+        self.assertEqual((p.scheme,p.netloc),("bloompad","pair"))
+        self.assertEqual(data["hosts"],["10.0.0.2,192.168.1.5"])
+        self.assertEqual(data["port"],["48172"])
+        self.assertEqual(data["pin"],["b"*64])
+        self.assertEqual(data["secret"],["c"*43])
+        for addrs,port in [([],48172),(["8.8.8.8"],48172),(["192.168.1.5"],0)]:
+            self.assertEqual(set(parse_qs(urlparse(pair_url("a"*32,"b"*64,"c"*43,addrs,port)).query)),{"id","pin","secret"})
+        many=["192.168.1."+str(i) for i in range(1,20)]
+        self.assertEqual(len(parse_qs(urlparse(pair_url("a"*32,"b"*64,"c"*43,many,48172)).query)["hosts"][0].split(",")),8)
+    def test_lan_discovery_scope(self):
+        with patch("server.socket.getaddrinfo", return_value=[(None,None,None,None,(ip,0)) for ip in ["192.168.1.5","192.168.1.5","127.0.0.1","8.8.8.8","172.19.0.3"]]):
+            self.assertEqual(lan_addresses(),["172.19.0.3","192.168.1.5"])
+        with patch("server.socket.getaddrinfo", side_effect=OSError):
+            self.assertEqual(lan_addresses(),[])
     def test_pair_reconnect_revoke(self):
         with tempfile.TemporaryDirectory() as d:
             folder=Path(d);m=Mouse();r=Receiver(folder,m,port=0)
@@ -36,7 +55,11 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(c.getpeercert(binary_form=True)).hexdigest(),r.fingerprint)
                 return c,c.makefile("rb")
             try:
-                link=parse_qs(urlparse(r.new_pair()).query);secret=link["secret"][0]
+                with patch("server.lan_addresses", return_value=["192.168.0.42"]):
+                    link=parse_qs(urlparse(r.new_pair()).query)
+                secret=link["secret"][0]
+                self.assertEqual(link["hosts"],["192.168.0.42"])
+                self.assertEqual(link["port"],[str(r.port)])
                 c,f=connect();send(c,{"op":"auth","token":"incorrect"});self.assertFalse(read(f)["ok"]);f.close();c.close()
                 c,f=connect();send(c,{"op":"pair","secret":"wrong"});self.assertFalse(read(f)["ok"]);f.close();c.close()
                 self.assertFalse(m.events)

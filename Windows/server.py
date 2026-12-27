@@ -1,6 +1,7 @@
 """BloomPad: an explicitly paired, pointer-only LAN receiver."""
 import argparse, ctypes, hashlib, hmac, ipaddress, json, os, secrets, socket, ssl, sys, threading, time, uuid
 from pathlib import Path
+from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -13,6 +14,22 @@ ALLOWED = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192
 def local(address):
     try: return any(ipaddress.ip_address(address) in n for n in ALLOWED)
     except ValueError: return False
+
+def lan_addresses():
+    """Private IPv4 addresses only; never advertise public or loopback endpoints."""
+    try:
+        entries = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        entries = []
+    return sorted({a[4][0] for a in entries if local(a[4][0]) and not a[4][0].startswith("127.")})[:8]
+
+def pair_url(host_id, fingerprint, secret, addresses, port):
+    query = {"id": host_id, "pin": fingerprint, "secret": secret}
+    hosts = sorted({a for a in addresses if local(a) and not a.startswith("127.")})[:8]
+    if hosts and type(port) is int and 1 <= port <= 65535:
+        query["hosts"] = ",".join(hosts)
+        query["port"] = str(port)
+    return "bloompad://pair?" + urlencode(query)
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def atomic(path, data):
@@ -85,9 +102,10 @@ class Receiver:
         self.active=None; self.slots=threading.BoundedSemaphore(4)
         self.stopping=threading.Event(); self.sock=None; self.discovery_status="Buscando red privada…"
     def new_pair(self):
+        addresses = lan_addresses()
         with self.lock:
             self.secret=secrets.token_urlsafe(32); self.expires=time.monotonic()+300
-            return f"bloompad://pair?id={self.host_id}&pin={self.fingerprint}&secret={self.secret}"
+            return pair_url(self.host_id, self.fingerprint, self.secret, addresses, self.port)
     def revoke(self):
         with self.lock:
             self.paired=""; self.secret=""; self.expires=0
@@ -176,11 +194,7 @@ def advertise(r):
     try:
         while not r.stopping.is_set():
             try:
-                addrs=[]
-                for a in socket.getaddrinfo(socket.gethostname(),None,socket.AF_INET):
-                    ip=a[4][0]
-                    if local(ip) and not ip.startswith("127.") and ip not in addrs: addrs.append(ip)
-                addrs.sort()
+                addrs=lan_addresses()
                 if addrs!=last or (addrs and z is None):
                     cleanup();last=addrs
                     if addrs:
@@ -189,9 +203,9 @@ def advertise(r):
                             addresses=[socket.inet_aton(x) for x in addrs],port=r.port,
                             properties={"id":r.host_id},server=f"bloompad-{r.host_id[:10]}.local.")
                         z.register_service(info)
-                r.discovery_status="Red privada lista" if z else "Esperando red Wi-Fi/LAN privada…"
+                r.discovery_status="Bonjour listo" if z else "Esperando red Wi-Fi/LAN privada…"
             except Exception:
-                cleanup();last=[];r.discovery_status="No se detecta red local; reintentando…"
+                cleanup();last=[];r.discovery_status="Bonjour no disponible; QR por IP local sigue habilitado"
             r.stopping.wait(4)
     finally: cleanup()
 
@@ -211,9 +225,10 @@ def gui(r):
     import tkinter as tk
     from PIL import ImageTk, Image
     import qrcode
-    root=tk.Tk(); root.title("BloomPad"); root.geometry("390x475")
+    root=tk.Tk(); root.title("BloomPad 0.1.1"); root.geometry("410x520")
     root.configure(bg="#111827"); title=tk.Label(root,text="BloomPad",font=("Segoe UI",24,"bold"),bg="#111827",fg="#A5F3FC"); title.pack(pady=12)
-    label=tk.Label(root,text="Iniciando…",bg="#111827",fg="white",font=("Segoe UI",10)); label.pack()
+    label=tk.Label(root,text="Iniciando…",bg="#111827",fg="white",font=("Segoe UI",10),wraplength=380); label.pack()
+    addresses=tk.Label(root,text="",bg="#111827",fg="#A5F3FC",font=("Segoe UI",9),wraplength=380); addresses.pack()
     image=tk.Label(root,bg="#fff"); image.pack(pady=12)
     options=tk.Frame(root,bg="#111827");options.pack()
     def pair():
@@ -225,6 +240,8 @@ def gui(r):
         except OSError: pass
         image.configure(image=""); label.configure(text="Vinculación eliminada")
     def status():
+        ips=lan_addresses()
+        addresses.configure(text="IP local: " + ", ".join(ips) if ips else "Sin IPv4 privada disponible")
         if r.active: label.configure(text="iPhone conectado")
         elif r.paired: label.configure(text="Esperando iPhone vinculado… · "+r.discovery_status)
         elif r.secret and time.monotonic()>r.expires: label.configure(text="QR vencido: pulsa Vincular iPhone")
