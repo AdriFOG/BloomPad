@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+*.spec
+*.xcodeproj/
+DerivedData/
+*.ipa
+*.exe
+*.pem
+*.sha256
